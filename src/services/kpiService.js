@@ -42,34 +42,63 @@ export const fetchSuppliers = async () => {
 
 export const fetchAgentMappings = async () => {
   try {
-    // Fetch all steam_contact_data to build agent mappings
-    const { data: contactData, error } = await supabase
+    console.log('=== FETCHING AGENT MAPPINGS (OPTIMIZED) ===');
+    
+    // Step 1: Get distinct agents with their names efficiently
+    // Only fetch records where agent_pid equals opvolg_agent_pid (these have names)
+    const { data: agentNameRecords, error: nameError } = await supabase
       .from('steam_contact_data')
-      .select('agent_pid, opvolg_agent_pid, opvolg_agent');
+      .select('agent_pid, opvolg_agent')
+      .not('agent_pid', 'is', null)
+      .not('opvolg_agent', 'is', null)
+      .eq('agent_pid', 'opvolg_agent_pid') // This ensures we get the name mapping
+      .limit(1000); // Should be enough for agent names
     
-    if (error) throw error;
+    if (nameError) throw nameError;
     
-    // Build agent mappings
+    // Build initial agent map
     const agentMap = {};
-    const followUpAgentMap = {};
-    const agentCallCounts = {};
-    
-    contactData?.forEach(record => {
-      // Count calls per agent_pid
-      if (record.agent_pid) {
-        agentCallCounts[record.agent_pid] = (agentCallCounts[record.agent_pid] || 0) + 1;
-        
-        // Map agent_pid to name when agent_pid equals opvolg_agent_pid
-        if (record.agent_pid === record.opvolg_agent_pid && record.opvolg_agent) {
-          agentMap[record.agent_pid] = record.opvolg_agent;
-        }
+    agentNameRecords?.forEach(record => {
+      if (!agentMap[record.agent_pid]) {
+        agentMap[record.agent_pid] = record.opvolg_agent;
       }
-      
-      // Track follow-up agents separately
-      if (record.opvolg_agent_pid && record.opvolg_agent) {
+    });
+    
+    // Step 2: Get follow-up agent names as fallback
+    const { data: followUpRecords, error: followUpError } = await supabase
+      .from('steam_contact_data')
+      .select('opvolg_agent_pid, opvolg_agent')
+      .not('opvolg_agent_pid', 'is', null)
+      .not('opvolg_agent', 'is', null)
+      .limit(1000);
+    
+    if (followUpError) throw followUpError;
+    
+    const followUpAgentMap = {};
+    followUpRecords?.forEach(record => {
+      if (!followUpAgentMap[record.opvolg_agent_pid]) {
         followUpAgentMap[record.opvolg_agent_pid] = record.opvolg_agent;
       }
     });
+    
+    // Step 3: Get all distinct agent_pids with counts
+    // This is more efficient than fetching all records
+    const { data: agentRecords, error: agentError } = await supabase
+      .from('steam_contact_data')
+      .select('agent_pid')
+      .not('agent_pid', 'is', null);
+    
+    if (agentError) throw agentError;
+    
+    // Count calls per agent
+    const agentCallCounts = {};
+    agentRecords?.forEach(record => {
+      if (record.agent_pid) {
+        agentCallCounts[record.agent_pid] = (agentCallCounts[record.agent_pid] || 0) + 1;
+      }
+    });
+    
+    console.log(`Found ${Object.keys(agentCallCounts).length} distinct agents`);
     
     // Merge mappings - use follow-up agent names as fallback
     Object.keys(agentCallCounts).forEach(pid => {
@@ -95,6 +124,7 @@ export const fetchAgentMappings = async () => {
     throw error;
   }
 };
+
 
 export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultCodeFilter = 'all', selectedSuppliers = []) => {
   const startDate = formatDateForSQL(dateRange.start);
@@ -128,45 +158,135 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
 
     if (leadsError) throw leadsError;
 
-    // Fetch steam contact data for call tracking
-    let contactDataQuery = supabase
+    // First, get the count to see how many records we're dealing with
+    let countQuery = supabase
       .from('steam_contact_data')
-      .select('id, created_at, opvolgdatum, agent_pid, resultaatcode, talking, ct_pid');
+      .select('*', { count: 'exact', head: true })
+      .gte('created_at', startDate)
+      .lte('created_at', endDate);
     
-    // Apply agent filter if specific agents are selected
     if (selectedAgentPids && selectedAgentPids.length > 0) {
-      contactDataQuery = contactDataQuery.in('agent_pid', selectedAgentPids);
+      countQuery = countQuery.in('agent_pid', selectedAgentPids);
     }
     
-    const { data: contactData, error: contactDataError } = await contactDataQuery;
+    const { count: totalCount, error: countError } = await countQuery;
     
-    if (contactDataError) {
-      console.error('Contact data error:', contactDataError);
-      throw contactDataError;
+    if (countError) {
+      console.error('Error counting contact data:', countError);
+      throw countError;
     }
+    
+    console.log(`Total contact records in date range: ${totalCount}`);
+    
+    // Implement pagination to fetch ALL data (mission critical!)
+    const PAGE_SIZE = 1000; // Supabase default limit
+    let contactData = [];
+    let fetchedCount = 0;
+    
+    console.log(`Starting paginated fetch for ${totalCount} records...`);
+    
+    // Fetch data in pages until we have all records
+    while (fetchedCount < totalCount) {
+      let contactDataQuery = supabase
+        .from('steam_contact_data')
+        .select('id, created_at, opvolgdatum, agent_pid, resultaatcode, talking, ct_pid')
+        .gte('created_at', startDate)
+        .lte('created_at', endDate)
+        .order('id', { ascending: true }) // Important for consistent pagination
+        .range(fetchedCount, fetchedCount + PAGE_SIZE - 1);
+      
+      // Apply agent filter if specific agents are selected
+      if (selectedAgentPids && selectedAgentPids.length > 0) {
+        contactDataQuery = contactDataQuery.in('agent_pid', selectedAgentPids);
+      }
+      
+      const { data, error: contactDataError } = await contactDataQuery;
+      
+      if (contactDataError) {
+        console.error('Error fetching contact data page:', contactDataError);
+        throw contactDataError;
+      }
+      
+      if (!data || data.length === 0) {
+        console.log('No more data to fetch');
+        break;
+      }
+      
+      contactData = contactData.concat(data);
+      fetchedCount += data.length;
+      
+      console.log(`Fetched ${fetchedCount}/${totalCount} records (${Math.round(fetchedCount/totalCount * 100)}%)`);
+      
+      // Safety check to prevent infinite loop
+      if (data.length < PAGE_SIZE) {
+        console.log('Received less than page size, assuming end of data');
+        break;
+      }
+    }
+    
+    console.log(`Pagination complete. Total fetched: ${contactData.length} records`);
+    
+    // Debug: Show date distribution of contact data
+    const dateDistribution = {};
+    contactData?.forEach(record => {
+      const date = new Date(record.created_at).toISOString().split('T')[0];
+      dateDistribution[date] = (dateDistribution[date] || 0) + 1;
+    });
     
     console.log('Contact Data Query Results:', {
       totalRecords: contactData?.length || 0,
       sampleRecords: contactData?.slice(0, 3) || []
     });
     
+    console.log('Date Distribution of Contact Data:', Object.entries(dateDistribution)
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, 10)
+      .map(([date, count]) => `${date}: ${count} records`)
+    );
+    
     // Fetch ALL ct_pids from steam_contact_data to identify which leads have been contacted
     // NOTE: Supplier filter removed - this now gets ALL contacted leads regardless of supplier
-    const leadSteamIdsInScope = leads.map(lead => lead.steam_lead_id).filter(id => id != null);
     
-    let contactedLeadsQuery = supabase
+    // First get count of contacted leads
+    const { count: contactedLeadsCount, error: contactedCountError } = await supabase
       .from('steam_contact_data')
-      .select('ct_pid')
-      .not('ct_pid', 'is', null);
+      .select('*', { count: 'exact', head: true })
+      .not('ct_pid', 'is', null)
+      .gte('created_at', startDate)
+      .lte('created_at', endDate);
     
-    // REMOVED: Supplier filtering for contacted leads
-    // This now retrieves all contacted leads to properly calculate "Niet Gebelde leads"
+    if (contactedCountError) {
+      console.error('Error counting contacted leads:', contactedCountError);
+      throw contactedCountError;
+    }
     
-    const { data: allContactedLeads, error: contactedLeadsError } = await contactedLeadsQuery;
+    console.log(`Total contacted leads to fetch: ${contactedLeadsCount}`);
     
-    if (contactedLeadsError) {
-      console.error('Error fetching contacted leads:', contactedLeadsError);
-      throw contactedLeadsError;
+    // Paginate through contacted leads
+    const allContactedLeads = [];
+    let contactedFetchedCount = 0;
+    
+    while (contactedFetchedCount < contactedLeadsCount) {
+      const { data, error: contactedLeadsError } = await supabase
+        .from('steam_contact_data')
+        .select('ct_pid')
+        .not('ct_pid', 'is', null)
+        .gte('created_at', startDate)
+        .lte('created_at', endDate)
+        .order('ct_pid', { ascending: true })
+        .range(contactedFetchedCount, contactedFetchedCount + PAGE_SIZE - 1);
+      
+      if (contactedLeadsError) {
+        console.error('Error fetching contacted leads page:', contactedLeadsError);
+        throw contactedLeadsError;
+      }
+      
+      if (!data || data.length === 0) break;
+      
+      allContactedLeads.push(...data);
+      contactedFetchedCount += data.length;
+      
+      if (data.length < PAGE_SIZE) break;
     }
     
     // Create a Set of all contacted lead IDs for fast lookup
@@ -174,16 +294,34 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       allContactedLeads?.map(record => record.ct_pid) || []
     );
     
+    console.log(`Fetched ${allContactedLeads.length} contacted leads`);
+    
     // Filter contact data by created_at date range ONLY (supplier filter removed)
     console.log('=== FILTERING LOGIC DEBUG ===');
-    console.log('Total contact data before filtering:', contactData?.length || 0);
-    console.log('Date range filter:', { start: dateRange.start, end: dateRange.end });
-    console.log('NOTE: Supplier filter NO LONGER applied to contact data');
+    console.log('Total contact data fetched from DB (with date filter):', contactData?.length || 0);
+    console.log('Date range used in DB query:', { startDate, endDate });
+    console.log('Date range for JS filtering:', { start: dateRange.start, end: dateRange.end });
+    console.log('NOTE: Date filtering now applied at database level');
     
     const filteredContactData = contactData?.filter(record => {
       const recordDate = new Date(record.created_at);
       const start = new Date(dateRange.start);
       const end = new Date(dateRange.end);
+      
+      // Debug logging for date filtering
+      if (contactData.indexOf(record) < 5) {
+        console.log('Sample record date filtering:', {
+          recordId: record.id,
+          recordCreatedAt: record.created_at,
+          recordDate: recordDate.toISOString(),
+          startDate: start.toISOString(),
+          endDate: end.toISOString(),
+          isAfterStart: recordDate >= start,
+          isBeforeEnd: recordDate <= end,
+          willBeIncluded: recordDate >= start && recordDate <= end
+        });
+      }
+      
       const dateInRange = recordDate >= start && recordDate <= end;
       
       // REMOVED: Supplier filtering logic
@@ -218,31 +356,95 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       return dateInRange;
     }) || [];
     
-    // Apply result code filter for distribution
-    let dataForDistribution = filteredContactData;
+    // Get result code distribution more efficiently
+    console.log('=== FETCHING RESULT CODE DISTRIBUTION ===');
     
-    if (resultCodeFilter === 'opgenomen') {
-      // Only include "answered" calls (talking > 0 and not voicemail)
-      dataForDistribution = filteredContactData.filter(record => 
-        record.talking > 0 && record.resultaatcode !== 402
-      );
+    // Create a separate query just for result codes - much more efficient
+    // First count how many result code records we have
+    let resultCodeCountQuery = supabase
+      .from('steam_contact_data')
+      .select('*', { count: 'exact', head: true })
+      .gte('created_at', startDate)
+      .lte('created_at', endDate)
+      .not('resultaatcode', 'is', null);
+    
+    // Apply agent filter if needed
+    if (selectedAgentPids && selectedAgentPids.length > 0) {
+      resultCodeCountQuery = resultCodeCountQuery.in('agent_pid', selectedAgentPids);
     }
     
-    // Calculate result code distribution for filtered data
+    // Apply result code filter
+    if (resultCodeFilter === 'opgenomen') {
+      // Only include "answered" calls (talking > 0 and not voicemail)
+      resultCodeCountQuery = resultCodeCountQuery.gt('talking', 0).neq('resultaatcode', 402);
+    }
+    
+    const { count: resultCodeCount, error: resultCountError } = await resultCodeCountQuery;
+    
+    if (resultCountError) {
+      console.error('Error counting result codes:', resultCountError);
+      throw resultCountError;
+    }
+    
+    console.log(`Total result code records to fetch: ${resultCodeCount}`);
+    
+    // Paginate through result code records
+    const resultCodeRecords = [];
+    let resultCodeFetchedCount = 0;
+    
+    while (resultCodeFetchedCount < resultCodeCount) {
+      let resultCodeQuery = supabase
+        .from('steam_contact_data')
+        .select('resultaatcode')
+        .gte('created_at', startDate)
+        .lte('created_at', endDate)
+        .not('resultaatcode', 'is', null)
+        .order('id', { ascending: true })
+        .range(resultCodeFetchedCount, resultCodeFetchedCount + PAGE_SIZE - 1);
+      
+      // Apply filters
+      if (selectedAgentPids && selectedAgentPids.length > 0) {
+        resultCodeQuery = resultCodeQuery.in('agent_pid', selectedAgentPids);
+      }
+      
+      if (resultCodeFilter === 'opgenomen') {
+        resultCodeQuery = resultCodeQuery.gt('talking', 0).neq('resultaatcode', 402);
+      }
+      
+      const { data, error: resultCodeError } = await resultCodeQuery;
+      
+      if (resultCodeError) {
+        console.error('Error fetching result codes page:', resultCodeError);
+        throw resultCodeError;
+      }
+      
+      if (!data || data.length === 0) break;
+      
+      resultCodeRecords.push(...data);
+      resultCodeFetchedCount += data.length;
+      
+      if (data.length < PAGE_SIZE) break;
+    }
+    
+    console.log(`Fetched ${resultCodeRecords.length} records for result code distribution`);
+    
+    // Calculate distribution from the minimal data
     const resultCodeDistribution = {};
-    dataForDistribution.forEach(record => {
+    resultCodeRecords?.forEach(record => {
       if (record.resultaatcode) {
         resultCodeDistribution[record.resultaatcode] = 
           (resultCodeDistribution[record.resultaatcode] || 0) + 1;
       }
     });
     
+    const totalRecordsInDistribution = resultCodeRecords?.length || 0;
+    
     // Convert to array format for the chart
     const resultCodeData = Object.entries(resultCodeDistribution).map(([code, count]) => ({
       code: parseInt(code),
       count,
-      percentage: dataForDistribution.length > 0 
-        ? ((count / dataForDistribution.length) * 100).toFixed(1)
+      percentage: totalRecordsInDistribution > 0 
+        ? ((count / totalRecordsInDistribution) * 100).toFixed(1)
         : 0
     })).sort((a, b) => b.count - a.count);
 
@@ -305,7 +507,9 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     });
     
     // Count leads that have been called (based on steam_contact_data)
+    // This is now accurate because we paginated through ALL records
     const uitgebeldeLeads = filteredContactData.length;
+    console.log(`Total uitgebelde leads (after pagination): ${uitgebeldeLeads}`);
     
     // Count planned callbacks within the date range
     const geplandeCallbacks = plannedCallbacks.length;
@@ -314,6 +518,9 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     const opgenomenBelletjes = filteredContactData.filter(record => {
       return record.talking > 0 && record.resultaatcode !== 402;
     }).length;
+    
+    // For very large datasets, consider using a separate COUNT query
+    // But since we already have all data paginated, this is accurate
     
     console.log('Opgenomen belletjes calculation:', {
       totalFilteredContacts: filteredContactData.length,
@@ -328,6 +535,8 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     const gesprokenLeads = filteredContactData.filter(record => {
       return record.talking > 60000 && record.resultaatcode !== 402;
     }).length;
+    
+    // All counts are now accurate because we fetch ALL data with pagination
     
     console.log('Gesproken leads calculation:', {
       totalFilteredContacts: filteredContactData.length,
@@ -362,17 +571,32 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       .map(lead => lead.steam_lead_id);
     
     if (leadSteamIds.length > 0) {
-      // Fetch first contact times for these leads
-      const { data: firstContactData, error: firstContactError } = await supabase
-        .from('steam_contact_data')
-        .select('ct_pid, record_startdatum')
-        .in('ct_pid', leadSteamIds)
-        .order('ct_pid')
-        .order('record_startdatum', { ascending: true });
+      // Fetch first contact times for these leads with pagination
+      const firstContactData = [];
       
-      if (firstContactError) {
-        console.error('Error fetching first contact times:', firstContactError);
-      } else {
+      // Process leads in chunks to avoid hitting the IN clause limit
+      const CHUNK_SIZE = 500; // Safe limit for IN clause
+      for (let i = 0; i < leadSteamIds.length; i += CHUNK_SIZE) {
+        const chunk = leadSteamIds.slice(i, i + CHUNK_SIZE);
+        
+        const { data, error: firstContactError } = await supabase
+          .from('steam_contact_data')
+          .select('ct_pid, record_startdatum')
+          .in('ct_pid', chunk)
+          .order('ct_pid')
+          .order('record_startdatum', { ascending: true });
+        
+        if (firstContactError) {
+          console.error('Error fetching first contact times:', firstContactError);
+          break;
+        }
+        
+        if (data) {
+          firstContactData.push(...data);
+        }
+      }
+      
+      if (firstContactData.length > 0) {
         // Group by ct_pid to get first contact for each lead
         const firstContactMap = {};
         firstContactData?.forEach(record => {
@@ -530,7 +754,7 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       
       resultCodeData,
       resultCodeFilter, // Pass through the filter type
-      totalCallsInDistribution: dataForDistribution.length, // Total calls shown in distribution
+      totalCallsInDistribution: totalRecordsInDistribution, // Total calls shown in distribution
       totalCallsInPeriod: filteredContactData.length,
       opgenomenLeads: opgenomenBelletjes,
       opgenomenLeadsPercentage: uitgebeldeLeads > 0 
