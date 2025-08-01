@@ -158,6 +158,20 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
 
     if (leadsError) throw leadsError;
 
+    // Extract lead IDs for supplier filtering
+    const supplierLeadIds = selectedSuppliers && selectedSuppliers.length > 0
+      ? leads.filter(lead => lead.steam_lead_id).map(lead => lead.steam_lead_id)
+      : [];
+    
+    const hasSupplierFilter = supplierLeadIds.length > 0;
+    const BATCH_SIZE = 1000; // PostgreSQL IN clause practical limit
+    
+    console.log('Supplier filtering:', {
+      hasFilter: hasSupplierFilter,
+      leadCount: supplierLeadIds.length,
+      selectedSuppliers
+    });
+
     // First, get the count to see how many records we're dealing with
     let countQuery = supabase
       .from('steam_contact_data')
@@ -167,6 +181,11 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     
     if (selectedAgentPids && selectedAgentPids.length > 0) {
       countQuery = countQuery.in('agent_pid', selectedAgentPids);
+    }
+    
+    // Apply supplier filter if needed
+    if (hasSupplierFilter && supplierLeadIds.length <= BATCH_SIZE) {
+      countQuery = countQuery.in('ct_pid', supplierLeadIds);
     }
     
     const { count: totalCount, error: countError } = await countQuery;
@@ -200,6 +219,17 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
         contactDataQuery = contactDataQuery.in('agent_pid', selectedAgentPids);
       }
       
+      // Apply supplier filter if needed
+      if (hasSupplierFilter) {
+        if (supplierLeadIds.length <= BATCH_SIZE) {
+          // Direct filtering for small datasets
+          contactDataQuery = contactDataQuery.in('ct_pid', supplierLeadIds);
+        } else {
+          // For large datasets, we'll filter client-side after fetching
+          console.log(`Warning: ${supplierLeadIds.length} leads exceed batch size, will filter client-side`);
+        }
+      }
+      
       const { data, error: contactDataError } = await contactDataQuery;
       
       if (contactDataError) {
@@ -226,6 +256,14 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     
     console.log(`Pagination complete. Total fetched: ${contactData.length} records`);
     
+    // Apply client-side supplier filtering if dataset was too large for IN clause
+    if (hasSupplierFilter && supplierLeadIds.length > BATCH_SIZE) {
+      const supplierLeadIdSet = new Set(supplierLeadIds);
+      const beforeCount = contactData.length;
+      contactData = contactData.filter(record => supplierLeadIdSet.has(record.ct_pid));
+      console.log(`Client-side supplier filtering: ${beforeCount} -> ${contactData.length} records`);
+    }
+    
     // Debug: Show date distribution of contact data
     const dateDistribution = {};
     contactData?.forEach(record => {
@@ -244,16 +282,23 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       .map(([date, count]) => `${date}: ${count} records`)
     );
     
-    // Fetch ALL ct_pids from steam_contact_data to identify which leads have been contacted
-    // NOTE: Supplier filter removed - this now gets ALL contacted leads regardless of supplier
+    // Fetch ALL ct_pids from steam_contact_data to identify which leads have EVER been contacted
+    // For "niet gebelde leads", we want leads that have NEVER been contacted (on any date)
     
-    // First get count of contacted leads
-    const { count: contactedLeadsCount, error: contactedCountError } = await supabase
+    // Get the steam_lead_ids we need to check
+    const leadSteamIdsToCheck = leads
+      .filter(lead => lead.steam_lead_id)
+      .map(lead => lead.steam_lead_id);
+    
+    console.log(`Checking contact status for ${leadSteamIdsToCheck.length} leads...`);
+    
+    // First get count of these specific leads that have been contacted (any date)
+    let contactedCountQuery = supabase
       .from('steam_contact_data')
       .select('*', { count: 'exact', head: true })
-      .not('ct_pid', 'is', null)
-      .gte('created_at', startDate)
-      .lte('created_at', endDate);
+      .in('ct_pid', leadSteamIdsToCheck);
+    
+    const { count: contactedLeadsCount, error: contactedCountError } = await contactedCountQuery;
     
     if (contactedCountError) {
       console.error('Error counting contacted leads:', contactedCountError);
@@ -263,40 +308,38 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     console.log(`Total contacted leads to fetch: ${contactedLeadsCount}`);
     
     // Paginate through contacted leads
-    const allContactedLeads = [];
+    let allContactedLeads = [];
     let contactedFetchedCount = 0;
     
-    while (contactedFetchedCount < contactedLeadsCount) {
-      const { data, error: contactedLeadsError } = await supabase
+    // Process in batches if we have many leads to check
+    const BATCH_SIZE_FOR_CHECK = 500;
+    for (let i = 0; i < leadSteamIdsToCheck.length; i += BATCH_SIZE_FOR_CHECK) {
+      const batch = leadSteamIdsToCheck.slice(i, i + BATCH_SIZE_FOR_CHECK);
+      
+      const { data, error: batchError } = await supabase
         .from('steam_contact_data')
         .select('ct_pid')
-        .not('ct_pid', 'is', null)
-        .gte('created_at', startDate)
-        .lte('created_at', endDate)
-        .order('ct_pid', { ascending: true })
-        .range(contactedFetchedCount, contactedFetchedCount + PAGE_SIZE - 1);
+        .in('ct_pid', batch);
       
-      if (contactedLeadsError) {
-        console.error('Error fetching contacted leads page:', contactedLeadsError);
-        throw contactedLeadsError;
+      if (batchError) {
+        console.error('Error fetching contacted leads batch:', batchError);
+        throw batchError;
       }
       
-      if (!data || data.length === 0) break;
-      
-      allContactedLeads.push(...data);
-      contactedFetchedCount += data.length;
-      
-      if (data.length < PAGE_SIZE) break;
+      if (data) {
+        allContactedLeads.push(...data);
+      }
     }
+      
     
     // Create a Set of all contacted lead IDs for fast lookup
     const contactedLeadIds = new Set(
       allContactedLeads?.map(record => record.ct_pid) || []
     );
     
-    console.log(`Fetched ${allContactedLeads.length} contacted leads`);
+    console.log(`Found ${contactedLeadIds.size} unique contacted leads out of ${leadSteamIdsToCheck.length} total leads`);
     
-    // Filter contact data by created_at date range ONLY (supplier filter removed)
+    // Filter contact data by created_at date range
     console.log('=== FILTERING LOGIC DEBUG ===');
     console.log('Total contact data fetched from DB (with date filter):', contactData?.length || 0);
     console.log('Date range used in DB query:', { startDate, endDate });
@@ -336,7 +379,8 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     const callbackResultCodes = [450, 451, 452, 455, 456, 457, 460, 470, 471, 472];
     
     // Filter contact data for planned callbacks (opvolgdatum) within date range
-    // AND with specific callback result codes (supplier filter removed)
+    // AND with specific callback result codes
+    // Note: contactData is already supplier-filtered if a supplier is selected
     const plannedCallbacks = contactData?.filter(record => {
       // Must have an opvolgdatum
       if (!record.opvolgdatum) return false;
@@ -373,6 +417,11 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       resultCodeCountQuery = resultCodeCountQuery.in('agent_pid', selectedAgentPids);
     }
     
+    // Apply supplier filter if needed
+    if (hasSupplierFilter && supplierLeadIds.length <= BATCH_SIZE) {
+      resultCodeCountQuery = resultCodeCountQuery.in('ct_pid', supplierLeadIds);
+    }
+    
     // Apply result code filter
     if (resultCodeFilter === 'opgenomen') {
       // Only include "answered" calls (talking > 0 and not voicemail)
@@ -389,13 +438,13 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     console.log(`Total result code records to fetch: ${resultCodeCount}`);
     
     // Paginate through result code records
-    const resultCodeRecords = [];
+    let resultCodeRecords = [];
     let resultCodeFetchedCount = 0;
     
     while (resultCodeFetchedCount < resultCodeCount) {
       let resultCodeQuery = supabase
         .from('steam_contact_data')
-        .select('resultaatcode')
+        .select('resultaatcode, ct_pid')
         .gte('created_at', startDate)
         .lte('created_at', endDate)
         .not('resultaatcode', 'is', null)
@@ -405,6 +454,11 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       // Apply filters
       if (selectedAgentPids && selectedAgentPids.length > 0) {
         resultCodeQuery = resultCodeQuery.in('agent_pid', selectedAgentPids);
+      }
+      
+      // Apply supplier filter if needed
+      if (hasSupplierFilter && supplierLeadIds.length <= BATCH_SIZE) {
+        resultCodeQuery = resultCodeQuery.in('ct_pid', supplierLeadIds);
       }
       
       if (resultCodeFilter === 'opgenomen') {
@@ -427,6 +481,14 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     }
     
     console.log(`Fetched ${resultCodeRecords.length} records for result code distribution`);
+    
+    // Apply client-side supplier filtering if dataset was too large for IN clause
+    if (hasSupplierFilter && supplierLeadIds.length > BATCH_SIZE) {
+      const supplierLeadIdSet = new Set(supplierLeadIds);
+      const beforeCount = resultCodeRecords.length;
+      resultCodeRecords = resultCodeRecords.filter(record => supplierLeadIdSet.has(record.ct_pid));
+      console.log(`Client-side supplier filtering for result codes: ${beforeCount} -> ${resultCodeRecords.length} records`);
+    }
     
     // Calculate distribution from the minimal data
     const resultCodeDistribution = {};
@@ -467,8 +529,6 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     if (installationsError) throw installationsError;
 
     // Calculate KPIs
-    // NOTE: Only "Binnengekomen leads" and "Unieke Binnengekomen Leads" are affected by supplier filter
-    // All other KPIs (Uitgebelde, Opgenomen, Gesproken, etc.) show data for ALL suppliers
     const binnenGekomenLeads = leads.length;
     
     // Calculate unique incoming leads based on steam_lead_id
@@ -500,6 +560,8 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
     
     console.log('Uncontacted leads calculation:', {
       totalLeads: leads.length,
+      leadsWithSteamId: leadSteamIdsToCheck.length,
+      contactedLeads: contactedLeadIds.size,
       nietGebeldeLeadsCount,
       uniekeNietGebeldeLeads,
       percentageUncontacted: leads.length > 0 ? 
@@ -576,6 +638,7 @@ export const fetchKPIMetrics = async (dateRange, selectedAgentPids = [], resultC
       
       // Process leads in chunks to avoid hitting the IN clause limit
       const CHUNK_SIZE = 500; // Safe limit for IN clause
+      // Note: leadSteamIds already contains only leads from selected suppliers
       for (let i = 0; i < leadSteamIds.length; i += CHUNK_SIZE) {
         const chunk = leadSteamIds.slice(i, i + CHUNK_SIZE);
         
